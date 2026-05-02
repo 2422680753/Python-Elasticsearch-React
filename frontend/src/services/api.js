@@ -19,8 +19,13 @@ export const resumeApi = {
     });
   },
 
-  getAll: () => {
-    return api.get('/resumes');
+  getAll: (page = 1, pageSize = 20) => {
+    return api.get('/resumes', {
+      params: {
+        page: page,
+        page_size: pageSize
+      }
+    });
   },
 
   getById: (id) => {

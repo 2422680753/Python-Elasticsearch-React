@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Select,
@@ -43,6 +43,8 @@ function CandidateMatcher() {
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [selectedCandidate, setSelectedCandidate] = useState(null);
   const [detailModalVisible, setDetailModalVisible] = useState(false);
+  
+  const abortControllerRef = useRef(null);
 
   useEffect(() => {
     fetchJobs();
@@ -60,7 +62,15 @@ function CandidateMatcher() {
     }
   }, [selectedJobId]);
 
-  const fetchJobs = async () => {
+  useEffect(() => {
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, []);
+
+  const fetchJobs = useCallback(async () => {
     setLoadingJobs(true);
     try {
       const response = await jobApi.getAll();
@@ -71,10 +81,16 @@ function CandidateMatcher() {
     } finally {
       setLoadingJobs(false);
     }
-  };
+  }, []);
 
-  const matchCandidates = async (jobId) => {
+  const matchCandidates = useCallback(async (jobId) => {
     if (!jobId) return;
+    
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    
+    abortControllerRef.current = new AbortController();
     
     setLoading(true);
     setCandidates([]);
@@ -82,19 +98,21 @@ function CandidateMatcher() {
       const response = await jobApi.matchCandidates(jobId, 20);
       setCandidates(response.data.matches || []);
     } catch (error) {
-      console.error('匹配候选人失败:', error);
-      message.error('匹配候选人失败');
+      if (error.name !== 'AbortError') {
+        console.error('匹配候选人失败:', error);
+        message.error('匹配候选人失败');
+      }
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const viewCandidateDetail = (candidate) => {
+  const viewCandidateDetail = useCallback((candidate) => {
     setSelectedCandidate(candidate);
     setDetailModalVisible(true);
-  };
+  }, []);
 
-  const goToInvite = (candidate) => {
+  const goToInvite = useCallback((candidate) => {
     const selectedJob = jobs.find(j => j.id === selectedJobId);
     navigate('/invite', {
       state: {
@@ -106,23 +124,153 @@ function CandidateMatcher() {
         job: selectedJob ? { title: selectedJob.title } : null
       }
     });
-  };
+  }, [jobs, selectedJobId, navigate]);
 
-  const getScoreColor = (score) => {
+  const handleCloseModal = useCallback(() => {
+    setDetailModalVisible(false);
+    setSelectedCandidate(null);
+  }, []);
+
+  const handleJobChange = useCallback((value) => {
+    setSelectedJobId(value);
+  }, []);
+
+  const handleReload = useCallback(() => {
+    matchCandidates(selectedJobId);
+  }, [matchCandidates, selectedJobId]);
+
+  const getScoreColor = useCallback((score) => {
     if (score >= 80) return '#52c41a';
     if (score >= 60) return '#1890ff';
     if (score >= 40) return '#faad14';
     return '#ff4d4f';
-  };
+  }, []);
 
-  const getScoreStatus = (score) => {
+  const getScoreStatus = useCallback((score) => {
     if (score >= 80) return '优秀';
     if (score >= 60) return '良好';
     if (score >= 40) return '一般';
     return '较低';
-  };
+  }, []);
 
-  const selectedJob = jobs.find(j => j.id === selectedJobId);
+  const selectedJob = useMemo(() => {
+    return jobs.find(j => j.id === selectedJobId);
+  }, [jobs, selectedJobId]);
+
+  const jobOptions = useMemo(() => {
+    return jobs.map(job => ({
+      value: job.id,
+      label: `${job.title} - ${job.company}`
+    }));
+  }, [jobs]);
+
+  const renderCandidateItem = useCallback((candidate, index) => {
+    return (
+      <List.Item>
+        <Card
+          hoverable
+          size="small"
+          title={
+            <Space>
+              <span style={{ 
+                fontSize: 20, 
+                fontWeight: 'bold',
+                color: index < 3 ? '#faad14' : '#666'
+              }}>
+                #{index + 1}
+              </span>
+              <Text strong style={{ fontSize: 16 }}>
+                {candidate.name || '未识别姓名'}
+              </Text>
+            </Space>
+          }
+          extra={
+            <Tag color={getScoreColor(candidate.final_score)} style={{ fontSize: 14, padding: '4px 12px' }}>
+              匹配度: {candidate.final_score}% ({getScoreStatus(candidate.final_score)})
+            </Tag>
+          }
+        >
+          <Progress
+            percent={candidate.final_score}
+            strokeColor={getScoreColor(candidate.final_score)}
+            showInfo={false}
+            style={{ marginBottom: 16 }}
+          />
+
+          <Descriptions size="small" column={1}>
+            <Descriptions.Item label="邮箱">
+              {candidate.email || '未识别'}
+            </Descriptions.Item>
+            <Descriptions.Item label="电话">
+              {candidate.phone || '未识别'}
+            </Descriptions.Item>
+          </Descriptions>
+
+          {candidate.skills && candidate.skills.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>技能：</Text>
+              <div style={{ marginTop: 4 }}>
+                <Space wrap size={[4, 4]}>
+                  {candidate.skills.slice(0, 5).map((skill, i) => (
+                    <Tag key={i} color="blue" style={{ margin: 2 }}>
+                      {skill}
+                    </Tag>
+                  ))}
+                  {candidate.skills.length > 5 && (
+                    <Tag>+{candidate.skills.length - 5}</Tag>
+                  )}
+                </Space>
+              </div>
+            </div>
+          )}
+
+          {candidate.detailed_scores && (
+            <div style={{ marginTop: 12 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>细分维度：</Text>
+              <Row gutter={8} style={{ marginTop: 4 }}>
+                <Col span={8}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    技能: {candidate.detailed_scores.skill_match}%
+                  </Text>
+                </Col>
+                <Col span={8}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    经验: {candidate.detailed_scores.experience_match}%
+                  </Text>
+                </Col>
+                <Col span={8}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    学历: {candidate.detailed_scores.education_match}%
+                  </Text>
+                </Col>
+              </Row>
+            </div>
+          )}
+
+          <Divider style={{ margin: '12px 0' }} />
+
+          <Space>
+            <Button
+              type="link"
+              size="small"
+              icon={<EyeOutlined />}
+              onClick={() => viewCandidateDetail(candidate)}
+            >
+              查看详情
+            </Button>
+            <Button
+              type="primary"
+              size="small"
+              icon={<SendOutlined />}
+              onClick={() => goToInvite(candidate)}
+            >
+              发送面试邀请
+            </Button>
+          </Space>
+        </Card>
+      </List.Item>
+    );
+  }, [getScoreColor, getScoreStatus, viewCandidateDetail, goToInvite]);
 
   return (
     <div>
@@ -146,12 +294,13 @@ function CandidateMatcher() {
               style={{ width: 400 }}
               loading={loadingJobs}
               value={selectedJobId}
-              onChange={(value) => {
-                setSelectedJobId(value);
-              }}
+              onChange={handleJobChange}
               allowClear
               showSearch
               optionFilterProp="children"
+              filterOption={(input, option) =>
+                option?.children?.toLowerCase()?.includes(input.toLowerCase())
+              }
             >
               {jobs.map(job => (
                 <Option key={job.id} value={job.id}>
@@ -161,8 +310,8 @@ function CandidateMatcher() {
             </Select>
             <Button
               type="primary"
-              icon={<ReloadOutlined />}
-              onClick={() => matchCandidates(selectedJobId)}
+              icon={<ReloadOutlined spin={loading} />}
+              onClick={handleReload}
               disabled={!selectedJobId}
               loading={loading}
             >
@@ -228,105 +377,7 @@ function CandidateMatcher() {
             <List
               grid={{ gutter: 16, column: 1, xs: 1, sm: 1, md: 2, lg: 2, xl: 3 }}
               dataSource={candidates}
-              renderItem={(candidate, index) => (
-                <List.Item>
-                  <Card
-                    hoverable
-                    size="small"
-                    title={
-                      <Space>
-                        <span style={{ 
-                          fontSize: 20, 
-                          fontWeight: 'bold',
-                          color: index < 3 ? '#faad14' : '#666'
-                        }}>
-                          #{index + 1}
-                        </span>
-                        <Text strong style={{ fontSize: 16 }}>
-                          {candidate.name || '未识别姓名'}
-                        </Text>
-                      </Space>
-                    }
-                    extra={
-                      <Tag color={getScoreColor(candidate.final_score)} style={{ fontSize: 14, padding: '4px 12px' }}>
-                        匹配度: {candidate.final_score}% ({getScoreStatus(candidate.final_score)})
-                      </Tag>
-                    }
-                  >
-                    <Progress
-                      percent={candidate.final_score}
-                      strokeColor={getScoreColor(candidate.final_score)}
-                      showInfo={false}
-                      style={{ marginBottom: 16 }}
-                    />
-
-                    <Descriptions size="small" column={1}>
-                      <Descriptions.Item label="邮箱">
-                        {candidate.email || '未识别'}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="电话">
-                        {candidate.phone || '未识别'}
-                      </Descriptions.Item>
-                    </Descriptions>
-
-                    {candidate.skills && candidate.skills.length > 0 && (
-                      <div style={{ marginTop: 12 }}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>技能：</Text>
-                        <div style={{ marginTop: 4 }}>
-                          <Space wrap size={[4, 4]}>
-                            {candidate.skills.slice(0, 5).map((skill, i) => (
-                              <Tag key={i} color="blue" style={{ margin: 2 }}>
-                                {skill}
-                              </Tag>
-                            ))}
-                            {candidate.skills.length > 5 && (
-                              <Tag>+{candidate.skills.length - 5}</Tag>
-                            )}
-                          </Space>
-                        </div>
-                      </div>
-                    )}
-
-                    {candidate.detailed_scores && (
-                      <div style={{ marginTop: 12 }}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>细分维度：</Text>
-                        <Row gutter={8} style={{ marginTop: 4 }}>
-                          <Col span={8}>
-                            <Text type="secondary" style={{ fontSize: 11 }}>技能: {candidate.detailed_scores.skill_match}%</Text>
-                          </Col>
-                          <Col span={8}>
-                            <Text type="secondary" style={{ fontSize: 11 }}>经验: {candidate.detailed_scores.experience_match}%</Text>
-                          </Col>
-                          <Col span={8}>
-                            <Text type="secondary" style={{ fontSize: 11 }}>学历: {candidate.detailed_scores.education_match}%</Text>
-                          </Col>
-                        </Row>
-                      </div>
-                    )}
-
-                    <Divider style={{ margin: '12px 0' }} />
-
-                    <Space>
-                      <Button
-                        type="link"
-                        size="small"
-                        icon={<EyeOutlined />}
-                        onClick={() => viewCandidateDetail(candidate)}
-                      >
-                        查看详情
-                      </Button>
-                      <Button
-                        type="primary"
-                        size="small"
-                        icon={<SendOutlined />}
-                        onClick={() => goToInvite(candidate)}
-                      >
-                        发送面试邀请
-                      </Button>
-                    </Space>
-                  </Card>
-                </List.Item>
-              )}
+              renderItem={renderCandidateItem}
             />
           )}
         </Spin>
@@ -340,21 +391,22 @@ function CandidateMatcher() {
           </span>
         }
         open={detailModalVisible}
-        onCancel={() => setDetailModalVisible(false)}
+        onCancel={handleCloseModal}
         width={700}
+        destroyOnClose
         footer={[
           <Button
             key="invite"
             type="primary"
             icon={<SendOutlined />}
             onClick={() => {
-              setDetailModalVisible(false);
+              handleCloseModal();
               goToInvite(selectedCandidate);
             }}
           >
             发送面试邀请
           </Button>,
-          <Button key="close" onClick={() => setDetailModalVisible(false)}>
+          <Button key="close" onClick={handleCloseModal}>
             关闭
           </Button>,
         ]}
@@ -451,4 +503,4 @@ function CandidateMatcher() {
   );
 }
 
-export default CandidateMatcher;
+export default React.memo(CandidateMatcher);

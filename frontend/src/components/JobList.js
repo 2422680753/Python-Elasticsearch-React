@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Table,
   Card,
@@ -21,7 +21,8 @@ import {
   TeamOutlined,
   DeleteOutlined,
   BriefcaseOutlined,
-  PlusOutlined
+  PlusOutlined,
+  ReloadOutlined
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { jobApi } from '../services/api';
@@ -30,56 +31,120 @@ const { Title, Text } = Typography;
 const { Search } = Input;
 const { Option } = Select;
 
+const DEBOUNCE_DELAY = 300;
+
 function JobList({ onAddJob }) {
-  const [jobs, setJobs] = useState([]);
+  const [tableData, setTableData] = useState({
+    jobs: [],
+    total: 0,
+    page: 1,
+    pageSize: 20
+  });
   const [loading, setLoading] = useState(false);
   const [selectedJob, setSelectedJob] = useState(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [searchText, setSearchText] = useState('');
+  
   const navigate = useNavigate();
+  const abortControllerRef = useRef(null);
+  const searchTimeoutRef = useRef(null);
 
-  useEffect(() => {
-    fetchJobs();
-  }, []);
-
-  const fetchJobs = async () => {
+  const fetchJobs = useCallback(async (page = 1, pageSize = 20, search = '') => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    
+    abortControllerRef.current = new AbortController();
+    
     setLoading(true);
     try {
       const response = await jobApi.getAll();
-      setJobs(response.data.jobs || []);
+      let jobs = response.data.jobs || [];
+      
+      if (search) {
+        const searchLower = search.toLowerCase();
+        jobs = jobs.filter(job => 
+          (job.title && job.title.toLowerCase().includes(searchLower)) ||
+          (job.company && job.company.toLowerCase().includes(searchLower)) ||
+          (job.location && job.location.toLowerCase().includes(searchLower))
+        );
+      }
+      
+      const startIndex = (page - 1) * pageSize;
+      const endIndex = startIndex + pageSize;
+      const paginatedJobs = jobs.slice(startIndex, endIndex);
+      
+      setTableData({
+        jobs: paginatedJobs,
+        total: jobs.length,
+        page: page,
+        pageSize: pageSize
+      });
     } catch (error) {
-      console.error('获取职位列表失败:', error);
-      message.error('获取职位列表失败');
+      if (error.name !== 'AbortError') {
+        console.error('获取职位列表失败:', error);
+        message.error('获取职位列表失败');
+      }
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const viewJob = (record) => {
+  useEffect(() => {
+    fetchJobs(1, 20);
+    
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      if (searchTimeoutRef.current) {
+        clearTimeout(searchTimeoutRef.current);
+      }
+    };
+  }, [fetchJobs]);
+
+  const debouncedSearch = useCallback((value) => {
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+    }
+    
+    searchTimeoutRef.current = setTimeout(() => {
+      setSearchText(value);
+      fetchJobs(1, tableData.pageSize, value);
+    }, DEBOUNCE_DELAY);
+  }, [fetchJobs, tableData.pageSize]);
+
+  const handleTableChange = useCallback((pagination) => {
+    const { current, pageSize } = pagination;
+    fetchJobs(current, pageSize, searchText);
+  }, [fetchJobs, searchText]);
+
+  const handleRefresh = useCallback(() => {
+    fetchJobs(tableData.page, tableData.pageSize, searchText);
+  }, [fetchJobs, tableData.page, tableData.pageSize, searchText]);
+
+  const viewJob = useCallback((record) => {
     setSelectedJob(record);
     setModalVisible(true);
-  };
+  }, []);
 
-  const goToMatch = (jobId) => {
+  const goToMatch = useCallback((jobId) => {
     navigate(`/match?jobId=${jobId}`);
-  };
+  }, [navigate]);
 
-  const filteredJobs = jobs.filter(job => {
-    const matchesSearch = !searchText || 
-      (job.title && job.title.toLowerCase().includes(searchText.toLowerCase())) ||
-      (job.company && job.company.toLowerCase().includes(searchText.toLowerCase())) ||
-      (job.location && job.location.toLowerCase().includes(searchText.toLowerCase()));
-    
-    return matchesSearch;
-  });
+  const handleCloseModal = useCallback(() => {
+    setModalVisible(false);
+    setSelectedJob(null);
+  }, []);
 
-  const columns = [
+  const columns = useMemo(() => [
     {
       title: '职位名称',
       dataIndex: 'title',
       key: 'title',
       render: (text) => <Text strong>{text || '未填写'}</Text>,
       width: 200,
+      ellipsis: true
     },
     {
       title: '公司名称',
@@ -87,6 +152,7 @@ function JobList({ onAddJob }) {
       key: 'company',
       render: (text) => text || '未填写',
       width: 180,
+      ellipsis: true
     },
     {
       title: '工作地点',
@@ -106,6 +172,7 @@ function JobList({ onAddJob }) {
       title: '要求技能',
       dataIndex: 'skills_required',
       key: 'skills_required',
+      width: 200,
       render: (skills) => {
         if (!skills) return <Text type="secondary">未填写</Text>;
         const skillList = typeof skills === 'string' ? skills.split(',') : skills;
@@ -134,6 +201,7 @@ function JobList({ onAddJob }) {
       title: '操作',
       key: 'action',
       width: 220,
+      fixed: 'right',
       render: (_, record) => (
         <Space>
           <Button
@@ -154,7 +222,18 @@ function JobList({ onAddJob }) {
         </Space>
       ),
     },
-  ];
+  ], [viewJob, goToMatch]);
+
+  const paginationConfig = useMemo(() => ({
+    current: tableData.page,
+    pageSize: tableData.pageSize,
+    total: tableData.total,
+    pageSizeOptions: ['10', '20', '50'],
+    showSizeChanger: true,
+    showQuickJumper: true,
+    showTotal: (total) => `共 ${total} 条记录`,
+    responsive: true
+  }), [tableData.page, tableData.pageSize, tableData.total]);
 
   return (
     <div>
@@ -164,12 +243,13 @@ function JobList({ onAddJob }) {
             placeholder="搜索职位名称、公司或地点"
             allowClear
             style={{ width: 350 }}
-            onChange={(e) => setSearchText(e.target.value)}
+            onChange={(e) => debouncedSearch(e.target.value)}
+            loading={loading}
           />
           <Button
             type="primary"
-            icon={<SearchOutlined />}
-            onClick={fetchJobs}
+            icon={<ReloadOutlined spin={loading} />}
+            onClick={handleRefresh}
           >
             刷新列表
           </Button>
@@ -184,8 +264,8 @@ function JobList({ onAddJob }) {
           )}
         </div>
 
-        <Spin spinning={loading}>
-          {filteredJobs.length === 0 ? (
+        <Spin spinning={loading} tip="加载中...">
+          {tableData.jobs.length === 0 && !loading ? (
             <Empty
               description="暂无职位数据"
               style={{ padding: '60px 0' }}
@@ -193,15 +273,12 @@ function JobList({ onAddJob }) {
           ) : (
             <Table
               columns={columns}
-              dataSource={filteredJobs}
+              dataSource={tableData.jobs}
               rowKey="id"
-              pagination={{
-                pageSize: 10,
-                showSizeChanger: true,
-                showQuickJumper: true,
-                showTotal: (total) => `共 ${total} 条记录`,
-              }}
+              pagination={paginationConfig}
+              onChange={handleTableChange}
               scroll={{ x: 1200 }}
+              size="middle"
             />
           )}
         </Spin>
@@ -215,7 +292,7 @@ function JobList({ onAddJob }) {
           </span>
         }
         open={modalVisible}
-        onCancel={() => setModalVisible(false)}
+        onCancel={handleCloseModal}
         footer={[
           <Button key="match" type="primary" onClick={() => {
             setModalVisible(false);
@@ -223,11 +300,12 @@ function JobList({ onAddJob }) {
           }}>
             <TeamOutlined /> 匹配候选人
           </Button>,
-          <Button key="close" onClick={() => setModalVisible(false)}>
+          <Button key="close" onClick={handleCloseModal}>
             关闭
           </Button>,
         ]}
         width={700}
+        destroyOnClose
       >
         {selectedJob && (
           <div>
@@ -290,4 +368,4 @@ function JobList({ onAddJob }) {
   );
 }
 
-export default JobList;
+export default React.memo(JobList);

@@ -46,8 +46,21 @@ def upload_resume():
 @app.route('/api/resumes', methods=['GET'])
 def get_all_resumes():
     try:
-        resumes = es_client.get_all_resumes()
-        return jsonify({'resumes': resumes}), 200
+        page = request.args.get('page', 1, type=int)
+        page_size = request.args.get('page_size', 20, type=int)
+        
+        page_size = min(max(page_size, 1), 100)
+        page = max(page, 1)
+        
+        result = es_client.get_all_resumes(page, page_size)
+        
+        return jsonify({
+            'resumes': result['resumes'],
+            'total': result['total'],
+            'page': result['page'],
+            'page_size': result['page_size'],
+            'total_pages': result['total_pages']
+        }), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
