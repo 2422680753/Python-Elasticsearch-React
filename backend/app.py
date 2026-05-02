@@ -1,0 +1,138 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from resume_parser import ResumeParser
+from elasticsearch_client import ElasticsearchClient
+from job_matcher import JobMatcher
+from interview_invitation import InterviewInvitation
+import os
+
+app = Flask(__name__)
+CORS(app)
+
+UPLOAD_FOLDER = 'uploads'
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+es_client = ElasticsearchClient()
+resume_parser = ResumeParser()
+job_matcher = JobMatcher(es_client)
+interview_invitation = InterviewInvitation()
+
+@app.route('/api/upload-resume', methods=['POST'])
+def upload_resume():
+    if 'resume' not in request.files:
+        return jsonify({'error': '没有上传文件'}), 400
+    
+    file = request.files['resume']
+    if file.filename == '':
+        return jsonify({'error': '没有选择文件'}), 400
+    
+    if file:
+        filename = os.path.join(UPLOAD_FOLDER, file.filename)
+        file.save(filename)
+        
+        try:
+            parsed_data = resume_parser.parse_resume(filename)
+            
+            doc_id = es_client.index_resume(parsed_data)
+            
+            return jsonify({
+                'message': '简历上传并解析成功',
+                'resume_id': doc_id,
+                'parsed_data': parsed_data
+            }), 200
+        except Exception as e:
+            return jsonify({'error': f'简历解析失败: {str(e)}'}), 500
+
+@app.route('/api/resumes', methods=['GET'])
+def get_all_resumes():
+    try:
+        resumes = es_client.get_all_resumes()
+        return jsonify({'resumes': resumes}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/resumes/<resume_id>', methods=['GET'])
+def get_resume(resume_id):
+    try:
+        resume = es_client.get_resume_by_id(resume_id)
+        if resume:
+            return jsonify({'resume': resume}), 200
+        else:
+            return jsonify({'error': '简历不存在'}), 404
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/jobs', methods=['POST'])
+def create_job():
+    try:
+        job_data = request.json
+        job_id = es_client.index_job(job_data)
+        return jsonify({
+            'message': '职位创建成功',
+            'job_id': job_id
+        }), 201
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/jobs', methods=['GET'])
+def get_all_jobs():
+    try:
+        jobs = es_client.get_all_jobs()
+        return jsonify({'jobs': jobs}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/jobs/<job_id>/match-candidates', methods=['GET'])
+def match_candidates(job_id):
+    try:
+        top_n = request.args.get('top_n', 10, type=int)
+        matches = job_matcher.match_candidates_for_job(job_id, top_n)
+        return jsonify({'matches': matches}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/send-interview-invitation', methods=['POST'])
+def send_interview_invitation():
+    try:
+        data = request.json
+        candidate_email = data.get('candidate_email')
+        candidate_name = data.get('candidate_name')
+        job_title = data.get('job_title')
+        interview_time = data.get('interview_time')
+        interview_location = data.get('interview_location', '线上')
+        
+        result = interview_invitation.send_invitation(
+            candidate_email,
+            candidate_name,
+            job_title,
+            interview_time,
+            interview_location
+        )
+        
+        return jsonify({'message': '面试邀请发送成功', 'result': result}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/search-candidates', methods=['GET'])
+def search_candidates():
+    try:
+        skills = request.args.get('skills', '')
+        experience = request.args.get('experience', '')
+        education = request.args.get('education', '')
+        
+        query = {}
+        if skills:
+            query['skills'] = skills.split(',')
+        if experience:
+            query['experience'] = experience
+        if education:
+            query['education'] = education
+        
+        candidates = es_client.search_candidates(query)
+        return jsonify({'candidates': candidates}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+if __name__ == '__main__':
+    es_client.create_indices()
+    app.run(debug=True, host='0.0.0.0', port=5000)
