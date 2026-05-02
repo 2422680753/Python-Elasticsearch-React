@@ -2,9 +2,13 @@ import re
 import os
 import json
 import logging
+import io
+import base64
 from datetime import datetime
 from collections import defaultdict
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Optional, Tuple, Union
+from dataclasses import dataclass
+from enum import Enum
 
 try:
     import spacy
@@ -31,10 +35,60 @@ try:
 except ImportError:
     HAS_PDFPLUMBER = False
 
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    import pytesseract
+    HAS_TESSERACT = True
+except ImportError:
+    HAS_TESSERACT = False
+
+try:
+    import fitz
+    HAS_FITZ = True
+except ImportError:
+    HAS_FITZ = False
+
+try:
+    import qrcode
+    import pyzbar.pyzbar as pyzbar
+    HAS_QR = True
+except ImportError:
+    HAS_QR = False
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-class ResumeParser:
+
+class TableType(Enum):
+    HEADER = "header"
+    CONTENT = "content"
+    SKILLS = "skills"
+    EXPERIENCE = "experience"
+    EDUCATION = "education"
+    PROJECTS = "projects"
+
+
+@dataclass
+class ParsedTable:
+    table_type: TableType
+    rows: List[List[str]]
+    extracted_data: Dict[str, Any]
+
+
+@dataclass
+class ParsedImage:
+    text: str
+    has_qr: bool
+    qr_data: Optional[str]
+    ocr_used: bool
+
+
+class AdvancedResumeParser:
     def __init__(self):
         self.nlp = None
         if HAS_SPACY:
@@ -46,12 +100,16 @@ class ResumeParser:
         
         self._init_keywords()
         self._init_patterns()
+        self._init_table_patterns()
         
         self.parse_stats = {
             'total_parsed': 0,
             'successful': 0,
             'failed': 0,
-            'partial_success': 0
+            'partial_success': 0,
+            'tables_processed': 0,
+            'ocr_used': 0,
+            'qr_found': 0
         }
     
     def _init_keywords(self):
@@ -157,25 +215,42 @@ class ResumeParser:
         self.section_keywords = {
             'skills': ['技能', 'skills', '技术', '专业技能', '掌握技能', '专业能力',
                        '技术栈', 'tech stack', 'technologies', 'tools', '工具',
-                       'IT技能', '编程技能', '软件技能'],
+                       'IT技能', '编程技能', '软件技能', 'skill'],
             'education': ['教育', 'education', '学历', '教育背景', '学习经历',
                          '教育经历', 'academic background', 'school', 'university',
                          '求学经历', '毕业院校', '就读院校'],
             'experience': ['工作', 'experience', 'employment', '职业经历', '工作经历',
                           '工作经验', 'professional experience', 'work experience',
-                          '职业经验', '职场经历', '从业经历', '任职经历'],
+                          '职业经验', '职场经历', '从业经历', '任职经历',
+                          'work history', 'employment history'],
             'projects': ['项目', 'project', '项目经验', 'project experience',
-                        '项目经历', '参与项目', '主要项目', '项目作品'],
+                        '项目经历', '参与项目', '主要项目', '项目作品',
+                        'projects', 'project work'],
             'certifications': ['证书', 'certification', '资质', 'qualification',
-                              '荣誉', '奖项', 'award', 'honor', '认证'],
-            'languages': ['语言', 'language', '外语', '语言能力', '语种']
+                              '荣誉', '奖项', 'award', 'honor', '认证',
+                              'certificates'],
+            'languages': ['语言', 'language', '外语', '语言能力', '语种'],
+            'contact': ['联系方式', '联系', 'contact', '电话', '邮箱', 'email', 'phone',
+                       '联络方式', '联系方式', '个人信息', 'basic info', '个人资料']
         }
+        
+        self.header_keywords = [
+            '姓名', 'name', '名字', '电话', 'phone', '手机', 'mobile', '邮箱', 'email',
+            '地址', 'address', '所在地', 'location', '性别', 'gender', '年龄', 'age',
+            '出生', 'birth', '出生日期', 'date of birth', '婚姻', 'marital', '政治面貌',
+            'political status', '民族', 'ethnicity', '籍贯', 'hometown', '身高', 'height',
+            '体重', 'weight', '照片', 'photo', '头像', 'avatar', '求职意向', 'position desired',
+            '期望职位', 'desired position', '期望薪资', 'expected salary', '期望地点', 'expected location',
+            '自我评价', 'self assessment', 'self evaluation', '个人简介', 'about me', 'profile',
+            'summary', 'objective', '求职目标', 'career objective'
+        ]
     
     def _init_patterns(self):
         self.patterns = {
             'email': [
                 r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
-                r'\b[\w\.-]+@[\w\.-]+\.\w+\b'
+                r'\b[\w\.-]+@[\w\.-]+\.\w+\b',
+                r'[a-zA-Z0-9_]+@[a-zA-Z0-9]+\.[a-zA-Z]{2,4}'
             ],
             'phone': [
                 r'\b1[3-9]\d{9}\b',
@@ -183,12 +258,14 @@ class ResumeParser:
                 r'\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}',
                 r'\d{3}[-\s]?\d{4}[-\s]?\d{4}',
                 r'\(\d{3}\)\s*\d{3}[-\s]?\d{4}',
-                r'\+?\d{1,3}[-\s]?\(?\d{2,3}\)?[-\s]?\d{3,4}[-\s]?\d{4}'
+                r'\+?\d{1,3}[-\s]?\(?\d{2,3}\)?[-\s]?\d{3,4}[-\s]?\d{4}',
+                r'(?:电话|手机|mobile|phone|tel)[：:]\s*([\d+\-\s()]+)'
             ],
             'chinese_name': [
                 r'^[\u4e00-\u9fa5]{2,4}$',
                 r'^[\u4e00-\u9fa5]{2,4}·[\u4e00-\u9fa5]{1,2}$',
-                r'^[\u4e00-\u9fa5]{2,3}（[\u4e00-\u9fa5]{1,2}）$'
+                r'^[\u4e00-\u9fa5]{2,3}（[\u4e00-\u9fa5]{1,2}）$',
+                r'(?:姓名|name)[：:]\s*([\u4e00-\u9fa5]{2,4})'
             ],
             'english_name': [
                 r'^[A-Z][a-z]+\s+[A-Z][a-z]+(\s+[A-Z][a-z]+)?$',
@@ -217,96 +294,400 @@ class ResumeParser:
                 r'(\d+)\s*year[s]?\s*(\d*)\s*month[s]?',
                 r'(\d+)\s*\+?\s*年',
                 r'(\d+)\s*\+?\s*year[s]?'
+            ],
+            'wechat': [
+                r'(?:微信|wechat|WeChat|vx)[：:]\s*([a-zA-Z0-9_-]+)',
+                r'微信[：:]?\s*([a-zA-Z][a-zA-Z0-9_-]{3,})'
+            ],
+            'qq': [
+                r'(?:QQ|qq)[：:]\s*(\d{5,15})',
+                r'QQ[：:]?\s*(\d{5,15})'
+            ],
+            'linkedin': [
+                r'(?:LinkedIn|linkedin|领英)[：:]\s*(https?://[^\s]+)',
+                r'linkedin\.com/in/[^\s]+'
+            ],
+            'github': [
+                r'(?:GitHub|github)[：:]\s*(https?://[^\s]+)',
+                r'github\.com/[^\s]+'
+            ],
+            'blog': [
+                r'(?:博客|blog|Blog)[：:]\s*(https?://[^\s]+)',
+                r'个人博客[：:]\s*(https?://[^\s]+)'
             ]
+        }
+    
+    def _init_table_patterns(self):
+        self.table_header_patterns = {
+            'name': ['姓名', '名字', 'name', 'Name', 'NAME'],
+            'phone': ['电话', '手机', 'mobile', 'phone', 'Phone', 'PHONE', '联系方式'],
+            'email': ['邮箱', 'email', 'Email', 'EMAIL', 'e-mail', 'E-mail'],
+            'education': ['学历', '教育', 'education', 'Education', '学校', 'university', 'college'],
+            'skills': ['技能', '技术', 'skills', 'Skills', '专业技能', '技术栈'],
+            'experience': ['工作', '公司', '企业', 'company', 'Company', '职位', 'position', 'Position'],
+            'projects': ['项目', 'project', 'Project', '项目名称'],
+            'date': ['时间', '日期', 'date', 'Date', '时间段', 'period', '起止时间']
+        }
+        
+        self.table_section_markers = {
+            'skills': ['技能', '技术能力', '专业技能', '掌握技能', 'IT技能'],
+            'experience': ['工作经历', '工作经验', '职业经历', '任职经历'],
+            'education': ['教育背景', '学习经历', '教育经历', '毕业院校'],
+            'projects': ['项目经验', '项目经历', '参与项目']
         }
     
     def _extract_text_from_file(self, file_path: str) -> str:
         ext = os.path.splitext(file_path)[1].lower()
         
+        extracted_data = {
+            'text': '',
+            'tables': [],
+            'images': [],
+            'metadata': {}
+        }
+        
         try:
             if ext == '.pdf':
-                return self._extract_text_from_pdf(file_path)
+                extracted_data = self._extract_text_from_pdf_advanced(file_path)
             elif ext in ['.docx', '.doc']:
-                return self._extract_text_from_docx(file_path)
+                extracted_data = self._extract_text_from_docx_advanced(file_path)
+            elif ext in ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.gif']:
+                extracted_data = self._extract_text_from_image(file_path)
             elif ext == '.txt':
-                return self._extract_text_from_txt(file_path)
+                extracted_data['text'] = self._extract_text_from_txt(file_path)
             else:
                 logger.warning(f"不支持的文件格式: {ext}，尝试按文本处理")
-                return self._extract_text_from_txt(file_path)
+                extracted_data['text'] = self._extract_text_from_txt(file_path)
+            
+            self._last_extracted_data = extracted_data
+            return extracted_data['text']
+            
         except Exception as e:
             logger.error(f"文件文本提取失败: {e}")
             raise
     
-    def _extract_text_from_pdf(self, file_path: str) -> str:
-        text = ""
+    def _extract_text_from_pdf_advanced(self, file_path: str) -> Dict[str, Any]:
+        result = {
+            'text': '',
+            'tables': [],
+            'images': [],
+            'metadata': {}
+        }
+        
+        all_text_parts = []
+        tables = []
         
         if HAS_PDFPLUMBER:
             try:
                 with pdfplumber.open(file_path) as pdf:
-                    for page in pdf.pages:
+                    result['metadata'] = pdf.metadata
+                    
+                    for page_num, page in enumerate(pdf.pages):
                         page_text = page.extract_text() or ""
-                        text += page_text + "\n"
+                        all_text_parts.append(page_text)
                         
-                        tables = page.extract_tables()
-                        for table in tables:
-                            if table:
-                                for row in table:
-                                    row_text = " ".join([str(cell) if cell else "" for cell in row])
-                                    if row_text.strip():
-                                        text += row_text + "\n"
+                        page_tables = page.extract_tables()
+                        for table in page_tables:
+                            if table and len(table) > 0:
+                                parsed_table = self._process_table(table, page_num)
+                                tables.append(parsed_table)
+                                
+                                table_text = self._table_to_text(table)
+                                if table_text.strip():
+                                    all_text_parts.append("\n" + table_text)
+                        
+                        if HAS_FITZ:
+                            try:
+                                page_images = self._extract_images_from_pdf_page(file_path, page_num)
+                                result['images'].extend(page_images)
+                            except Exception as e:
+                                logger.debug(f"PDF图片提取失败: {e}")
                 
-                if text.strip():
-                    logger.info("使用 pdfplumber 成功提取 PDF 文本")
-                    return self._normalize_text(text)
+                if all_text_parts:
+                    result['text'] = self._normalize_text('\n'.join(all_text_parts))
+                    result['tables'] = tables
+                    logger.info(f"使用 pdfplumber 高级提取成功，处理了 {len(tables)} 个表格")
+                    self.parse_stats['tables_processed'] += len(tables)
+                    return result
+                    
             except Exception as e:
-                logger.warning(f"pdfplumber 提取失败: {e}，尝试 PyPDF2")
+                logger.warning(f"pdfplumber 高级提取失败: {e}，尝试备用方法")
         
         if HAS_PYPDF2:
             try:
                 with open(file_path, 'rb') as file:
                     reader = PyPDF2.PdfReader(file)
+                    result['metadata'] = reader.metadata
+                    
                     for page in reader.pages:
                         page_text = page.extract_text() or ""
-                        text += page_text + "\n"
-                
-                logger.info("使用 PyPDF2 提取 PDF 文本")
-                return self._normalize_text(text)
+                        all_text_parts.append(page_text)
+                    
+                    result['text'] = self._normalize_text('\n'.join(all_text_parts))
+                    logger.info("使用 PyPDF2 提取 PDF 文本")
+                    return result
             except Exception as e:
                 logger.error(f"PyPDF2 提取失败: {e}")
-                raise
         
-        raise ImportError("没有可用的 PDF 解析库，请安装 pdfplumber 或 PyPDF2")
+        if HAS_FITZ:
+            try:
+                doc = fitz.open(file_path)
+                result['metadata'] = doc.metadata
+                
+                for page in doc:
+                    page_text = page.get_text()
+                    all_text_parts.append(page_text)
+                
+                result['text'] = self._normalize_text('\n'.join(all_text_parts))
+                logger.info("使用 fitz (PyMuPDF) 提取 PDF 文本")
+                return result
+            except Exception as e:
+                logger.error(f"fitz 提取失败: {e}")
+        
+        raise ImportError("没有可用的 PDF 解析库，请安装 pdfplumber 或 PyPDF2 或 fitz")
     
-    def _extract_text_from_docx(self, file_path: str) -> str:
+    def _process_table(self, table: List[List[str]], page_num: int) -> ParsedTable:
+        if not table or len(table) == 0:
+            return ParsedTable(TableType.CONTENT, table, {})
+        
+        extracted_data = {}
+        
+        header_row = table[0] if table else []
+        header_lower = [str(h).lower().strip() if h else '' for h in header_row]
+        
+        table_type = TableType.CONTENT
+        
+        for marker_type, markers in self.table_section_markers.items():
+            for marker in markers:
+                marker_lower = marker.lower()
+                if any(marker_lower in str(cell).lower() for row in table for cell in row if cell):
+                    if marker_type == 'skills':
+                        table_type = TableType.SKILLS
+                    elif marker_type == 'experience':
+                        table_type = TableType.EXPERIENCE
+                    elif marker_type == 'education':
+                        table_type = TableType.EDUCATION
+                    elif marker_type == 'projects':
+                        table_type = TableType.PROJECTS
+                    break
+        
+        if table_type == TableType.CONTENT:
+            for col_idx, header in enumerate(header_lower):
+                for field, patterns in self.table_header_patterns.items():
+                    for pattern in patterns:
+                        if pattern.lower() in header:
+                            for row in table[1:]:
+                                if col_idx < len(row) and row[col_idx]:
+                                    if field not in extracted_data:
+                                        extracted_data[field] = []
+                                    extracted_data[field].append(str(row[col_idx]).strip())
+                            break
+        
+        if len(table) == 2 and len(table[0]) <= 3:
+            for col_idx in range(len(table[0])):
+                header = str(table[0][col_idx]).lower().strip() if table[0][col_idx] else ''
+                value = str(table[1][col_idx]).strip() if col_idx < len(table[1]) and table[1][col_idx] else ''
+                
+                if value:
+                    for field, patterns in self.table_header_patterns.items():
+                        for pattern in patterns:
+                            if pattern.lower() in header:
+                                if field not in extracted_data:
+                                    extracted_data[field] = []
+                                extracted_data[field].append(value)
+                                break
+        
+        return ParsedTable(table_type, table, extracted_data)
+    
+    def _table_to_text(self, table: List[List[str]]) -> str:
+        lines = []
+        for row in table:
+            row_text = " | ".join([str(cell).strip() if cell else "" for cell in row if cell])
+            if row_text.strip():
+                lines.append(row_text)
+        return "\n".join(lines)
+    
+    def _extract_images_from_pdf_page(self, pdf_path: str, page_num: int) -> List[ParsedImage]:
+        if not HAS_FITZ or not HAS_PIL:
+            return []
+        
+        images = []
+        
+        try:
+            doc = fitz.open(pdf_path)
+            page = doc[page_num]
+            
+            image_list = page.get_images(full=True)
+            
+            for img_index, img in enumerate(image_list):
+                xref = img[0]
+                base_image = doc.extract_image(xref)
+                image_bytes = base_image["image"]
+                
+                parsed_image = self._process_image_bytes(image_bytes)
+                if parsed_image:
+                    images.append(parsed_image)
+            
+            doc.close()
+        except Exception as e:
+            logger.debug(f"PDF图片提取失败: {e}")
+        
+        return images
+    
+    def _extract_text_from_docx_advanced(self, file_path: str) -> Dict[str, Any]:
         if not HAS_DOCX:
             raise ImportError("请安装 python-docx 库来解析 Word 文档")
         
+        result = {
+            'text': '',
+            'tables': [],
+            'images': [],
+            'metadata': {}
+        }
+        
+        all_text_parts = []
+        tables = []
+        
         try:
             doc = Document(file_path)
-            text_parts = []
-            
-            for para in doc.paragraphs:
-                if para.text.strip():
-                    text_parts.append(para.text)
-            
-            for table in doc.tables:
-                for row in table.rows:
-                    row_text = " ".join([cell.text.strip() for cell in row.cells if cell.text.strip()])
-                    if row_text:
-                        text_parts.append(row_text)
             
             for section in doc.sections:
                 header = section.header
                 for para in header.paragraphs:
                     if para.text.strip():
-                        text_parts.insert(0, para.text)
+                        all_text_parts.insert(0, para.text)
+                
+                footer = section.footer
+                for para in footer.paragraphs:
+                    if para.text.strip():
+                        all_text_parts.append(para.text)
             
-            logger.info("成功提取 Word 文档文本")
-            return self._normalize_text("\n".join(text_parts))
+            for para in doc.paragraphs:
+                if para.text.strip():
+                    all_text_parts.append(para.text)
+            
+            for table_idx, table in enumerate(doc.tables):
+                table_data = []
+                for row in table.rows:
+                    row_data = []
+                    for cell in row.cells:
+                        row_data.append(cell.text)
+                    table_data.append(row_data)
+                
+                if table_data and len(table_data) > 0:
+                    parsed_table = self._process_table(table_data, 0)
+                    tables.append(parsed_table)
+                    
+                    table_text = self._table_to_text(table_data)
+                    if table_text.strip():
+                        all_text_parts.append("\n" + table_text)
+            
+            result['tables'] = tables
+            self.parse_stats['tables_processed'] += len(tables)
+            
+            for rel in doc.part.rels.values():
+                if "image" in rel.target_ref:
+                    try:
+                        image_bytes = rel.target_part.blob
+                        parsed_image = self._process_image_bytes(image_bytes)
+                        if parsed_image:
+                            result['images'].append(parsed_image)
+                    except Exception as e:
+                        logger.debug(f"Word文档图片提取失败: {e}")
+            
+            result['text'] = self._normalize_text('\n'.join(all_text_parts))
+            logger.info(f"成功提取 Word 文档文本，处理了 {len(tables)} 个表格")
+            return result
             
         except Exception as e:
             logger.error(f"Word 文档解析失败: {e}")
             raise
+    
+    def _extract_text_from_image(self, file_path: str) -> Dict[str, Any]:
+        result = {
+            'text': '',
+            'tables': [],
+            'images': [],
+            'metadata': {}
+        }
+        
+        if not HAS_PIL:
+            logger.error("需要安装 PIL 库来处理图片")
+            return result
+        
+        try:
+            image = Image.open(file_path)
+            parsed_image = self._process_image(image)
+            
+            if parsed_image:
+                result['text'] = parsed_image.text
+                result['images'].append(parsed_image)
+                
+                if parsed_image.ocr_used:
+                    self.parse_stats['ocr_used'] += 1
+                if parsed_image.has_qr:
+                    self.parse_stats['qr_found'] += 1
+            
+            logger.info(f"图片处理完成，OCR文本长度: {len(result['text'])}")
+            return result
+            
+        except Exception as e:
+            logger.error(f"图片处理失败: {e}")
+            return result
+    
+    def _process_image_bytes(self, image_bytes: bytes) -> Optional[ParsedImage]:
+        if not HAS_PIL:
+            return None
+        
+        try:
+            image = Image.open(io.BytesIO(image_bytes))
+            return self._process_image(image)
+        except Exception as e:
+            logger.debug(f"图片字节处理失败: {e}")
+            return None
+    
+    def _process_image(self, image: Image.Image) -> Optional[ParsedImage]:
+        text = ""
+        has_qr = False
+        qr_data = None
+        ocr_used = False
+        
+        if HAS_QR:
+            try:
+                import numpy as np
+                image_np = np.array(image)
+                qr_codes = pyzbar.decode(image_np)
+                
+                for qr in qr_codes:
+                    qr_text = qr.data.decode('utf-8')
+                    qr_data = qr_text
+                    has_qr = True
+                    text += "\n" + qr_text
+                    logger.info(f"识别到二维码: {qr_text[:50]}...")
+            except Exception as e:
+                logger.debug(f"二维码识别失败: {e}")
+        
+        if HAS_TESSERACT:
+            try:
+                try:
+                    text += "\n" + pytesseract.image_to_string(image, lang='chi_sim+eng')
+                except Exception:
+                    try:
+                        text += "\n" + pytesseract.image_to_string(image, lang='eng')
+                    except Exception:
+                        text += "\n" + pytesseract.image_to_string(image)
+                
+                ocr_used = True
+                logger.info(f"OCR 文本提取完成，长度: {len(text)}")
+            except Exception as e:
+                logger.debug(f"OCR 处理失败: {e}")
+        
+        return ParsedImage(
+            text=text,
+            has_qr=has_qr,
+            qr_data=qr_data,
+            ocr_used=ocr_used
+        )
     
     def _extract_text_from_txt(self, file_path: str) -> str:
         encodings = ['utf-8', 'gbk', 'gb2312', 'gb18030', 'utf-16', 'latin-1']
@@ -328,30 +709,83 @@ class ResumeParser:
     def _normalize_text(self, text: str) -> str:
         text = re.sub(r'\r\n', '\n', text)
         text = re.sub(r'\r', '\n', text)
-        
         text = re.sub(r'[ \t]+', ' ', text)
-        
         text = re.sub(r'\n{3,}', '\n\n', text)
-        
-        text = re.sub(r'•|●|○|■|□|※|★|☆|◆|◇|►', '-', text)
-        
+        text = re.sub(r'•|●|○|■|□|※|★|☆|◆|◇|►|▪|▫|■|□|●|○', '-', text)
         text = re.sub(r'[　]+', ' ', text)
-        
+        text = re.sub(r'[│├└┌┐┘┴┬┤]', ' | ', text)
         text = text.strip()
         
         return text
     
+    def _extract_key_fields_from_tables(self) -> Dict[str, Any]:
+        if not hasattr(self, '_last_extracted_data'):
+            return {}
+        
+        extracted = {}
+        tables_data = self._last_extracted_data.get('tables', [])
+        
+        for parsed_table in tables_data:
+            table_data = parsed_table.extracted_data
+            
+            if 'name' in table_data:
+                names = [n for n in table_data['name'] if n and len(n) >= 2]
+                if names and not extracted.get('name'):
+                    extracted['name'] = names[0]
+            
+            if 'phone' in table_data:
+                phones = []
+                for p in table_data['phone']:
+                    phone_match = self._extract_phone(str(p))
+                    if phone_match:
+                        phones.append(phone_match)
+                if phones and not extracted.get('phone'):
+                    extracted['phone'] = phones[0]
+            
+            if 'email' in table_data:
+                emails = []
+                for e in table_data['email']:
+                    email_match = self._extract_email(str(e))
+                    if email_match:
+                        emails.append(email_match)
+                if emails and not extracted.get('email'):
+                    extracted['email'] = emails[0]
+        
+        return extracted
+    
     def _extract_name(self, text: str, lines: List[str]) -> Optional[str]:
         logger.debug("开始提取姓名...")
         
-        for i, line in enumerate(lines[:10]):
+        if hasattr(self, '_last_extracted_data'):
+            table_fields = self._extract_key_fields_from_tables()
+            if table_fields.get('name'):
+                logger.info(f"从表格中提取到姓名: {table_fields['name']}")
+                return table_fields['name']
+        
+        if hasattr(self, '_last_extracted_data'):
+            images = self._last_extracted_data.get('images', [])
+            for img in images:
+                if img.has_qr and img.qr_data:
+                    name_from_qr = self._extract_name_from_qr(img.qr_data)
+                    if name_from_qr:
+                        logger.info(f"从二维码中提取到姓名: {name_from_qr}")
+                        return name_from_qr
+        
+        for i, line in enumerate(lines[:15]):
             line = line.strip()
-            if not line or len(line) < 2 or len(line) > 20:
+            if not line or len(line) < 2 or len(line) > 30:
                 continue
+            
+            label_match = re.search(r'(?:姓名|name|名字)[：:]\s*([\u4e00-\u9fa5]{2,4})', line, re.IGNORECASE)
+            if label_match:
+                name = label_match.group(1).strip()
+                if 2 <= len(name) <= 10:
+                    logger.info(f"从标签格式提取到姓名: {name}")
+                    return name
             
             for pattern in self.patterns['chinese_name']:
                 if re.match(pattern, line):
-                    if not re.search(r'(公司|大学|学院|学校|科技|软件|信息|网络|技术|集团|企业)', line):
+                    if not re.search(r'(公司|大学|学院|学校|科技|软件|信息|网络|技术|集团|企业|有限公司|股份)', line):
                         logger.info(f"从第 {i+1} 行提取到中文名: {line}")
                         return line
             
@@ -363,7 +797,7 @@ class ResumeParser:
         
         if self.nlp:
             try:
-                doc = self.nlp(text[:1000])
+                doc = self.nlp(text[:2000])
                 for ent in doc.ents:
                     if ent.label_ == 'PERSON':
                         name = ent.text.strip()
@@ -385,8 +819,37 @@ class ResumeParser:
         logger.warning("未能提取到姓名")
         return None
     
+    def _extract_name_from_qr(self, qr_data: str) -> Optional[str]:
+        patterns = [
+            r'姓名[：:]\s*([\u4e00-\u9fa5]{2,4})',
+            r'FN[：:]\s*([\u4e00-\u9fa5A-Za-z\s]+)',
+            r'N[：:]\s*([\u4e00-\u9fa5A-Za-z\s]+)',
+            r'姓名[:：]\s*([^\n\r,，;；]+)'
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, qr_data)
+            if match:
+                name = match.group(1).strip()
+                if 2 <= len(name) <= 20:
+                    return name
+        
+        chinese_names = re.findall(r'[\u4e00-\u9fa5]{2,4}', qr_data)
+        if chinese_names:
+            for name in chinese_names:
+                if not re.search(r'(公司|大学|学院|学校|科技|软件)', name):
+                    return name
+        
+        return None
+    
     def _extract_email(self, text: str) -> Optional[str]:
         logger.debug("开始提取邮箱...")
+        
+        if hasattr(self, '_last_extracted_data'):
+            table_fields = self._extract_key_fields_from_tables()
+            if table_fields.get('email'):
+                logger.info(f"从表格中提取到邮箱: {table_fields['email']}")
+                return table_fields['email']
         
         for pattern in self.patterns['email']:
             matches = re.findall(pattern, text)
@@ -401,6 +864,12 @@ class ResumeParser:
     
     def _extract_phone(self, text: str) -> Optional[str]:
         logger.debug("开始提取电话...")
+        
+        if hasattr(self, '_last_extracted_data'):
+            table_fields = self._extract_key_fields_from_tables()
+            if table_fields.get('phone'):
+                logger.info(f"从表格中提取到电话: {table_fields['phone']}")
+                return table_fields['phone']
         
         clean_text = re.sub(r'[-_\s()（）]+', '', text)
         
@@ -418,6 +887,19 @@ class ResumeParser:
                     logger.info(f"提取到电话: {phone}")
                     return phone
         
+        label_patterns = [
+            r'(?:电话|手机|mobile|phone|tel)[：:]\s*([\d+\-\s()（）]+)',
+            r'(?:联系|联络)[：:].*?(\d{11})',
+        ]
+        
+        for pattern in label_patterns:
+            matches = re.findall(pattern, text, re.IGNORECASE)
+            for match in matches:
+                phone = re.sub(r'[^\d+]', '', str(match))
+                if len(phone) >= 10:
+                    logger.info(f"从标签格式提取到电话: {phone}")
+                    return phone
+        
         logger.warning("未能提取到电话")
         return None
     
@@ -426,6 +908,16 @@ class ResumeParser:
         
         skills = set()
         text_lower = text.lower()
+        
+        if hasattr(self, '_last_extracted_data'):
+            tables_data = self._last_extracted_data.get('tables', [])
+            for parsed_table in tables_data:
+                if parsed_table.table_type == TableType.SKILLS:
+                    for row in parsed_table.rows:
+                        for cell in row:
+                            if cell:
+                                cell_skills = self._extract_skills_from_text(str(cell))
+                                skills.update(cell_skills)
         
         for section_type, section_contents in sections.items():
             if section_type in ['skills', 'projects', 'experience']:
@@ -455,6 +947,18 @@ class ResumeParser:
         skill_list = sorted(list(skills), key=len, reverse=True)
         logger.info(f"提取到 {len(skill_list)} 个技能")
         return skill_list
+    
+    def _extract_skills_from_text(self, text: str) -> set:
+        skills = set()
+        text_lower = text.lower()
+        
+        for skill in self.skill_keywords:
+            skill_lower = skill.lower()
+            if skill_lower in text_lower:
+                normalized_skill = self._normalize_skill(skill)
+                skills.add(normalized_skill)
+        
+        return skills
     
     def _normalize_skill(self, skill: str) -> str:
         skill = skill.strip().lower()
@@ -541,6 +1045,13 @@ class ResumeParser:
         
         education_list = []
         
+        if hasattr(self, '_last_extracted_data'):
+            tables_data = self._last_extracted_data.get('tables', [])
+            for parsed_table in tables_data:
+                if parsed_table.table_type == TableType.EDUCATION:
+                    table_entries = self._parse_education_table(parsed_table.rows)
+                    education_list.extend(table_entries)
+        
         if 'education' in sections:
             for content in sections['education']:
                 edu_entries = self._parse_education_section(content)
@@ -549,8 +1060,56 @@ class ResumeParser:
         if not education_list:
             education_list = self._extract_education_from_text(text, lines)
         
+        education_list = [e for e in education_list if e]
+        
         logger.info(f"提取到 {len(education_list)} 条教育背景")
         return education_list
+    
+    def _parse_education_table(self, table: List[List[str]]) -> List[Dict[str, Any]]:
+        entries = []
+        
+        if not table or len(table) < 2:
+            return entries
+        
+        headers = [str(h).lower().strip() if h else '' for h in table[0]]
+        
+        school_col = None
+        degree_col = None
+        date_col = None
+        major_col = None
+        
+        for col_idx, header in enumerate(headers):
+            if '学校' in header or '大学' in header or '学院' in header or 'university' in header or 'college' in header:
+                school_col = col_idx
+            elif '学历' in header or '学位' in header or 'degree' in header:
+                degree_col = col_idx
+            elif '时间' in header or '日期' in header or 'date' in header or 'period' in header:
+                date_col = col_idx
+            elif '专业' in header or 'major' in header or 'department' in header:
+                major_col = col_idx
+        
+        for row in table[1:]:
+            if not row:
+                continue
+            
+            entry = {}
+            
+            if school_col is not None and school_col < len(row) and row[school_col]:
+                entry['school'] = str(row[school_col]).strip()
+            
+            if degree_col is not None and degree_col < len(row) and row[degree_col]:
+                entry['degree'] = self._normalize_degree(str(row[degree_col]).strip())
+            
+            if date_col is not None and date_col < len(row) and row[date_col]:
+                entry['period'] = str(row[date_col]).strip()
+            
+            if major_col is not None and major_col < len(row) and row[major_col]:
+                entry['major'] = str(row[major_col]).strip()
+            
+            if entry:
+                entries.append(self._clean_education_entry(entry))
+        
+        return entries
     
     def _parse_education_section(self, content: str) -> List[Dict[str, Any]]:
         entries = []
@@ -714,6 +1273,13 @@ class ResumeParser:
         
         experience_list = []
         
+        if hasattr(self, '_last_extracted_data'):
+            tables_data = self._last_extracted_data.get('tables', [])
+            for parsed_table in tables_data:
+                if parsed_table.table_type == TableType.EXPERIENCE:
+                    table_entries = self._parse_experience_table(parsed_table.rows)
+                    experience_list.extend(table_entries)
+        
         for section_type in ['experience', 'projects']:
             if section_type in sections:
                 for content in sections[section_type]:
@@ -723,8 +1289,64 @@ class ResumeParser:
         if not experience_list:
             experience_list = self._extract_experience_from_text(text, lines)
         
+        experience_list = [e for e in experience_list if e]
+        
         logger.info(f"提取到 {len(experience_list)} 条工作/项目经验")
         return experience_list
+    
+    def _parse_experience_table(self, table: List[List[str]]) -> List[Dict[str, Any]]:
+        entries = []
+        
+        if not table or len(table) < 2:
+            return entries
+        
+        headers = [str(h).lower().strip() if h else '' for h in table[0]]
+        
+        company_col = None
+        position_col = None
+        date_col = None
+        desc_col = None
+        
+        for col_idx, header in enumerate(headers):
+            if '公司' in header or '企业' in header or 'company' in header or 'employer' in header:
+                company_col = col_idx
+            elif '职位' in header or '岗位' in header or 'position' in header or 'title' in header or 'role' in header:
+                position_col = col_idx
+            elif '时间' in header or '日期' in header or 'date' in header or 'period' in header or '起止' in header:
+                date_col = col_idx
+            elif '描述' in header or 'description' in header or '职责' in header or '工作内容' in header:
+                desc_col = col_idx
+        
+        for row in table[1:]:
+            if not row:
+                continue
+            
+            entry = {}
+            
+            if company_col is not None and company_col < len(row) and row[company_col]:
+                entry['company'] = str(row[company_col]).strip()
+            
+            if position_col is not None and position_col < len(row) and row[position_col]:
+                entry['position'] = str(row[position_col]).strip()
+            
+            if date_col is not None and date_col < len(row) and row[date_col]:
+                entry['period'] = str(row[date_col]).strip()
+                
+                date_match = re.search(self.patterns['date_range'][0], entry['period'])
+                if date_match:
+                    groups = date_match.groups()
+                    if len(groups) >= 2:
+                        years = self._calculate_experience_years(groups[0], groups[1])
+                        if years:
+                            entry['duration_years'] = years
+            
+            if desc_col is not None and desc_col < len(row) and row[desc_col]:
+                entry['description'] = str(row[desc_col]).strip()
+            
+            if entry:
+                entries.append(self._clean_experience_entry(entry))
+        
+        return entries
     
     def _parse_experience_section(self, content: str, section_type: str) -> List[Dict[str, Any]]:
         entries = []
@@ -750,7 +1372,7 @@ class ResumeParser:
                         end = groups[1] if len(groups) > 1 else ''
                         current_entry['period'] = f"{start} - {end}"
                         
-                        years = self._calculate_experience_years(groups[0], end)
+                        years = self._calculate_experience_years(start, end)
                         if years:
                             current_entry['duration_years'] = years
                         
@@ -895,7 +1517,6 @@ class ResumeParser:
             line_stripped = line.strip()
             if not line_stripped:
                 continue
-            
             line_lower = line_stripped.lower()
             
             for section_type, keywords in self.section_keywords.items():
@@ -1152,6 +1773,9 @@ class ResumeParser:
                 '_sections_found': list(sections.keys()),
                 '_total_lines': len(lines),
                 '_text_length': len(text),
+                '_tables_processed': self.parse_stats.get('tables_processed', 0),
+                '_ocr_used': self.parse_stats.get('ocr_used', 0),
+                '_qr_found': self.parse_stats.get('qr_found', 0),
                 'parsed_at': datetime.now().isoformat()
             }
             
@@ -1185,3 +1809,6 @@ class ResumeParser:
                 self.parse_stats['successful'] / self.parse_stats['total_parsed'] * 100, 2
             ) if self.parse_stats['total_parsed'] > 0 else 0
         }
+
+
+ResumeParser = AdvancedResumeParser

@@ -129,11 +129,14 @@ def send_interview_invitation():
 @app.route('/api/search-candidates', methods=['GET'])
 def search_candidates():
     try:
+        keyword = request.args.get('keyword', '')
         skills = request.args.get('skills', '')
         experience = request.args.get('experience', '')
         education = request.args.get('education', '')
         
         query = {}
+        if keyword:
+            query['keyword'] = keyword
         if skills:
             query['skills'] = skills.split(',')
         if experience:
@@ -142,9 +145,47 @@ def search_candidates():
             query['education'] = education
         
         candidates = es_client.search_candidates(query)
-        return jsonify({'candidates': candidates}), 200
+        return jsonify({
+            'candidates': candidates,
+            'total': len(candidates)
+        }), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    try:
+        status = es_client.get_health_status()
+        return jsonify(status), 200
+    except Exception as e:
+        return jsonify({
+            'healthy': False,
+            'error': str(e),
+            'timestamp': str(__import__('datetime').datetime.now())
+        }), 503
+
+@app.route('/api/stats', methods=['GET'])
+def get_stats():
+    try:
+        stats = es_client.get_advanced_stats()
+        return jsonify(stats), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/cache/clear', methods=['POST'])
+def clear_cache():
+    try:
+        es_client.clear_cache()
+        return jsonify({'message': '缓存已清除'}), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/ping', methods=['GET'])
+def ping():
+    return jsonify({
+        'status': 'ok',
+        'timestamp': str(__import__('datetime').datetime.now())
+    }), 200
 
 if __name__ == '__main__':
     es_client.create_indices()
